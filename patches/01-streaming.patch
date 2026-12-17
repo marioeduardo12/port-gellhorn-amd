@@ -1,0 +1,757 @@
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index a9681c2..e653342 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -2250,3 +2250,3 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
+     let band = 3u32.saturating_sub(i as u32);
+-    band.saturating_sub(larp_hle::cardmem::texture_drop())
++    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+ }
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 121ed59..f0fdfbe 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -151,2 +151,27 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None,
+ 
++/// Optional environment override (`LARP_CARD_BUDGET_MB=<mb>`) for `--card-budget`,
++/// so launchers that pass `LARP_*` env vars can cap VRAM usage (e.g. `6450` MB).
++fn env_budget() -> u64 {
++    static ENV: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *ENV.get_or_init(|| {
++        let mb = std::env::var("LARP_CARD_BUDGET_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&mb| mb >= 1024)
++            .unwrap_or(0);
++        if mb != 0 {
++            tracing::info!("card memory: budget {mb} MB (LARP_CARD_BUDGET_MB); the lower of it and the system's holds");
++        }
++        mb << 20
++    })
++}
++
++fn asked_budget() -> u64 {
++    match (ASKED.load(Relaxed), env_budget()) {
++        (0, e) => e,
++        (a, 0) => a,
++        (a, e) => a.min(e),
++    }
++}
++
+ /// The figures of this frame and the streamed textures' heaps' bytes at the
+@@ -155,2 +180,5 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None,
+ fn look() -> (Option<Figures>, u64) {
++    let Some(host) = crate::host::host_if_initialized() else {
++        return (None, 0);
++    };
+     let frame = crate::frame::current();
+@@ -160,4 +188,4 @@ fn look() -> (Option<Figures>, u64) {
+     }
+-    let asked = ASKED.load(Relaxed);
+-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
++    let asked = asked_budget();
++    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+         budget: if asked == 0 { system } else { system.min(asked) },
+@@ -215,2 +243,194 @@ pub fn texture_drop() -> u32 {
+ 
++/// The levels below the title's choice for a texture the title put in
++/// `band` (0 the coarsest, 3 the finest and nearest): the player's texture
++/// detail, or the distance-aware streaming pressure where that asks for
++/// more ([`Pressure`]). Hot path: two relaxed atomic loads, no locks.
++pub fn band_drop(band: u32) -> u32 {
++    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
++}
++
++/// Smooth, cliff-free distance-aware texture thinning under VRAM pressure:
++/// NEVER creates a 2-mip jump between `band 3` (ultra-close, 0–3 m) and
++/// `band 2` (close/near props, 3–10 m). Dropping `band 2` by 2 while `band 3`
++/// dropped by 1 previously skipped `band 1` completely (`[0, 0, 0, 2]`), so
++/// any nearby object crossing `thresholds[0]` flipped back and forth between
++/// sharp (`band 2`) and play-doh (`band 0`).
++///
++/// | level | bands 0-1 (far) | band 2 (near-mid) | band 3 (close) |
++/// |-------|-----------------|-------------------|----------------|
++/// | 0     | 0               | 0                 | 0              |
++/// | 1     | 1               | 0                 | 0              |
++/// | 2     | 1               | 1                 | 0              |
++pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
++    match level {
++        0 => 0,
++        1 => u32::from(band <= 1),
++        _ => u32::from(band <= 2),
++    }
++}
++
++/// Adaptive distance-aware streaming pressure state machine with anti-bounce
++/// hysteresis so textures never oscillate between sharp and blurry.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Pressure {
++    pub(crate) level: u32,
++    hot: u32,
++    calm: u32,
++    bounces: u32,
++    since_lower: u32,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct Sample {
++    /// New refusals since the last frame step.
++    pub(crate) refused: u64,
++    /// Pool usage in thousandths of its budget (0..=1000+).
++    pub(crate) pool_milli: u64,
++    /// Level demanded by VRAM usage alone (`card_most`).
++    pub(crate) card_most: u32,
++}
++
++/// Capped at level 2 so `band 3` (close) and `band 2` (near-mid) NEVER suffer
++/// a 2-mip cliff (`band 2` drops by at most 1, `band 3` by 0; with
++/// `texture_detail = 1 level down`, bands `[0, 1, 2, 3]` stay locked at
++/// `[0, 0, 1, 2]` with zero oscillation).
++pub(crate) const MOST_PRESSURE: u32 = 2;
++const CARD_OVER_MOST: u32 = 1;
++const CARD_CRITICAL_MOST: u32 = 2;
++const PROACTIVE_POOL_MOST: u32 = 2;
++/// Only thin proactively if the native 3,977 MB streaming pool ever exceeds 95%.
++const PROACTIVE_POOL_MILLI: u64 = 950;
++/// Hold the current thinning level until pool usage drops below 88%.
++const POOL_HOLD_MILLI: u64 = 880;
++const RAISE_FAR_MID_FRAMES: u32 = 15;
++const RAISE_TO_L2_FRAMES: u32 = 45;
++const LOWER_FRAMES: u32 = 450;
++const BOUNCE_FRAMES: u32 = 300;
++const MOST_BOUNCES: u32 = 3;
++
++fn card_most(f: Option<Figures>) -> u32 {
++    match f {
++        Some(f) if f.used > f.budget.saturating_mul(96) / 100 => CARD_CRITICAL_MOST,
++        Some(f) if f.used > f.target() => CARD_OVER_MOST,
++        _ => 0,
++    }
++}
++
++impl Pressure {
++    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
++
++    fn raise_frames(&self) -> u32 {
++        match self.level {
++            0 => RAISE_FAR_MID_FRAMES,
++            _ => RAISE_TO_L2_FRAMES,
++        }
++    }
++
++    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
++        self.since_lower = self.since_lower.saturating_add(1);
++        let proactive = s.pool_milli >= PROACTIVE_POOL_MILLI && self.level < PROACTIVE_POOL_MOST;
++        let card_pressed = self.level < s.card_most;
++        let pressed = s.refused > 0 || card_pressed || proactive;
++        if pressed {
++            self.calm = 0;
++            self.hot += 1;
++            if self.hot >= self.raise_frames() && self.level < MOST_PRESSURE {
++                self.hot = 0;
++                if self.since_lower <= BOUNCE_FRAMES {
++                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
++                }
++                self.level += 1;
++                return Some(self.level);
++            }
++            return None;
++        }
++        self.hot = 0;
++        if s.pool_milli >= POOL_HOLD_MILLI || (s.card_most > 0 && self.level <= s.card_most) {
++            self.calm = 0;
++            return None;
++        }
++        self.calm += 1;
++        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
++            self.calm = 0;
++            self.level -= 1;
++            self.since_lower = 0;
++            if self.level == 0 {
++                self.bounces = self.bounces.saturating_sub(1);
++            }
++            return Some(self.level);
++        }
++        None
++    }
++}
++
++static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
++static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
++
++const SMALL_CARD: u64 = 10 << 30;
++
++fn small_card() -> Option<bool> {
++    let mut memory = crate::host::host_if_initialized()?.adapter_memory();
++    let named = ASKED.load(Relaxed);
++    if named != 0 && (memory == 0 || named < memory) {
++        memory = named;
++    }
++    (memory != 0).then_some(memory < SMALL_CARD)
++}
++
++/// `LARP_STREAM_PRESSURE`: on by default on cards under 10 GiB, off on larger
++/// cards; `0` or `1` overrides for any card.
++fn pressure_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if let Some(&on) = ON.get() {
++        return on;
++    }
++    let asked = std::env::var("LARP_STREAM_PRESSURE").ok().map(|v| v.trim().to_owned());
++    let on = match asked.as_deref() {
++        Some("0") => false,
++        Some("1") => true,
++        _ => match small_card() {
++            Some(small) => small,
++            None => return false,
++        },
++    };
++    *ON.get_or_init(|| {
++        tracing::info!(on, small_card = small_card(), "LARP_STREAM_PRESSURE (distance-aware texture thinning)");
++        on
++    })
++}
++
++/// Steps the distance-aware streaming pressure once per title frame (`crate::frame`).
++pub(crate) fn pressure_tick(frame: u64) {
++    let last = PRESSURE_FRAME.load(Relaxed);
++    if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    if !pressure_on() {
++        return;
++    }
++    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else {
++        return;
++    };
++    let Ok(mut g) = PRESSURE.try_lock() else { return };
++    let (p, seen) = &mut *g;
++    let refused = refused_total.saturating_sub(*seen);
++    *seen = refused_total;
++    let f = figures();
++    let cm = card_most(f);
++    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
++    if let Some(level) = p.step(Sample { refused, pool_milli, card_most: cm }) {
++        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
++        tracing::info!(
++            level,
++            pool_mb = used >> 20,
++            budget_mb = budget >> 20,
++            refused,
++            card_mb = f.map_or(0, |x| x.used >> 20),
++            card_most = cm,
++            "streaming pressure: distance-aware texture thinning level {level} of {MOST_PRESSURE} (far & mid thinned first, near kept sharp)"
++        );
++    }
++}
++
+ /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
+@@ -390,3 +610,6 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+ mod tests {
+-    use super::packs_on;
++    use super::{
++        LOWER_FRAMES, MOST_PRESSURE, Pressure, RAISE_FAR_MID_FRAMES, RAISE_TO_L2_FRAMES, Sample, adaptive_drop,
++        packs_on,
++    };
+ 
+@@ -404,2 +627,36 @@ mod tests {
+     }
++
++    #[test]
++    fn adaptive_drop_is_monotonic_with_no_two_mip_cliff_between_near_bands() {
++        let bands = [0u32, 1, 2, 3];
++        // Level 0: untouched.
++        assert_eq!(bands.map(|b| adaptive_drop(0, b)), [0, 0, 0, 0]);
++        // Level 1: only far bands (0..=1) drop by 1; near-mid (2) and close (3) untouched.
++        assert_eq!(bands.map(|b| b.saturating_sub(adaptive_drop(1, b))), [0, 0, 2, 3]);
++        // Level 2 (max): smooth monotonic [0, 0, 1, 3] (or [0, 0, 1, 2] when combined with texture_drop=1),
++        // never skipping band 1 between band 2 and band 3!
++        assert_eq!(bands.map(|b| b.saturating_sub(adaptive_drop(2, b))), [0, 0, 1, 3]);
++        assert_eq!(bands.map(|b| b.saturating_sub(adaptive_drop(3, b))), [0, 0, 1, 3]);
++    }
++
++    #[test]
++    fn pressure_raises_on_refusals_and_holds_without_oscillation() {
++        let mut p = Pressure::NEW;
++        for _ in 0..(RAISE_FAR_MID_FRAMES + RAISE_TO_L2_FRAMES + 20) {
++            p.step(Sample { refused: 0, pool_milli: 960, card_most: 0 });
++        }
++        assert_eq!(p.level, MOST_PRESSURE);
++        for _ in 0..200 {
++            p.step(Sample { refused: 5000, pool_milli: 1000, card_most: MOST_PRESSURE });
++        }
++        assert_eq!(p.level, MOST_PRESSURE);
++        let mut lowered = false;
++        for _ in 0..LOWER_FRAMES {
++            if p.step(Sample { refused: 0, pool_milli: 800, card_most: 0 }).is_some() {
++                lowered = true;
++            }
++        }
++        assert!(lowered);
++        assert_eq!(p.level, MOST_PRESSURE - 1);
++    }
+ }
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index b82982f..8f54b4c 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -252,2 +252,3 @@ pub(crate) extern "system" fn wait(
+         crate::host::tick();
++        crate::cardmem::pressure_tick(frame);
+         crate::stall::start();
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index dca53c8..2a8f8c0 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -128,4 +128,4 @@ const CATEGORIES: usize = 10;
+ static TITLE: OnceLock<Title> = OnceLock::new();
+-/// The pool budget the launch asked for, in bytes; 0 for the title's own
+-/// ([`install`], [`lower_budget`]).
++/// The category-scaling target the launch asked for, in bytes; 0 uses the
++/// automatic target ([`install`], [`lower_categories`]).
+ static ASKED: AtomicU64 = AtomicU64::new(0);
+@@ -185,16 +185,40 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
+ /// [`lower_budget`] still only ever lowers.
+-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+-    if physical == 0 || physical >= (10 << 30) {
+-        return asked;
++/// Optional environment override (`LARP_STREAM_BUDGET_MB=<mb>`) for the
++/// category-scaling target, taking precedence over `--stream-budget` when a
++/// launcher passes a fixed flag.
++fn env_category_target() -> u64 {
++    static ENV: OnceLock<u64> = OnceLock::new();
++    *ENV.get_or_init(|| {
++        let mb = std::env::var("LARP_STREAM_BUDGET_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&mb| mb >= 512)
++            .unwrap_or(0);
++        if mb != 0 {
++            tracing::info!(
++                "streamed memory: category target {mb} MB (LARP_STREAM_BUDGET_MB) overrides launch flag"
++            );
++        }
++        (mb << 20) & !0xFFFF
++    })
++}
++
++/// The target for scaling streaming categories (`g_mem_stream_category_budgets`).
++/// Uses an explicit target when under 10 GiB (capped only by the native pool in
++/// [`lower_categories`]), or on `< 10 GiB` cards without an explicit target uses
++/// 40% of the lesser of the process's DXGI budget and physical VRAM so nearby
++/// city mip textures (Category 0) get ~760 MB instead of thrashing at 635 MB.
++fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
++    if asked != 0 {
++        return asked & !0xFFFF;
+     }
+-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+-    match (asked, third) {
+-        (0, third) => third,
+-        (asked, 0) => asked,
+-        (asked, third) => asked.min(third),
++    if physical == 0 || physical >= (10 << 30) {
++        return 0;
+     }
++    let usable = if process_budget == 0 { physical } else { process_budget.min(physical) };
++    (usable.saturating_mul(2) / 5) & !0xFFFF
+ }
+ 
+-/// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+-/// [`lower_budget`] lowers it.
++/// Where the title's pool budget came from: [`BUDGET_TITLES`] when the native
++/// total pool is kept ([`lower_categories`]).
+ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
+@@ -213,34 +237,26 @@ fn budget_from(from: u8) -> &'static str {
+ 
+-/// The budget the launch asked for (`larp run --stream-budget`) takes
+-/// the place of the title's, with the category budgets lowered in its
+-/// ratio. Where the launch asked for none and the adapter's dedicated
+-/// memory is under 10 GiB, a third of the smaller of that and the
+-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+-///
+-/// The title's budgets are constants its graphics init sets by the console
+-/// it sees (`xmem_set_stream_budgets`: the pool's and one for each
+-/// category), sized for a console's memory; it asks the system nothing.
+-/// The card's memory the layer takes for streamed textures and buffers
+-/// follows what the title streams, so a card with less memory than the
+-/// console needs the title to stream less, and the budgets are the title's
+-/// own means for that: its fit lowers the level caps of the lowest
+-/// priority owners of a category that is over its budget, and a hand-out
+-/// past the pool's is refused. Lowering the pool's alone would refuse
+-/// loads without telling the fit what to thin, hence the categories.
++/// Scales the title's 10 category budgets (`g_mem_stream_category_budgets`) by
++/// the ratio of `asked` to the console pool while keeping the native total
++/// pool `g_mem_stream_pool_budget` (`3,977 MB`) intact (`larpcity/larp #2411`).
+ ///
+-/// Called from [`open`]: the title's init calls the pager's init right
+-/// after it has set the budgets and has read the pool's for nothing but
+-/// that call's arguments, and no hand-out comes before it. A budget is a
+-/// multiple of 64 KiB, as the title counts its use (a small page is
+-/// refused where the use equals the budget). Only lower: one at or above
+-/// the title's leaves the title's.
+-fn lower_budget() {
+-    let launch = ASKED.load(Relaxed) & !0xFFFF;
++/// Why the native total pool MUST stay intact:
++/// `g_mem_stream_pool_used` counts host virtual-arena streaming allocations
++/// (non-discardable world/map/script/collision resources plus category loads),
++/// NOT direct GPU VRAM (which is bounded separately by `cardmem` and
++/// `mips::Store::trim`). Lowering `g_mem_stream_pool_budget` to ~2,455 MB caused
++/// 16M–43M budget refusals per minute, permanently setting `g_mem_stream_starved = 1`
++/// and `g_mem_stream_pressure = 1`, which forced `tex_stream_budget_lower_caps`
++/// to repeatedly unload and reload nearby textures right next to the player.
++fn lower_categories() {
++    let env_target = env_category_target();
++    let launch = if env_target != 0 { env_target } else { ASKED.load(Relaxed) & !0xFFFF };
+     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+-    let asked = auto_stream_budget(launch, process, physical);
+-    let (from, source) = if launch != 0 && asked == launch {
+-        (BUDGET_ASKED, "--stream-budget")
++    let process = crate::cardmem::figures().map_or(0, |f| f.system);
++    let asked = auto_category_target(launch, process, physical);
++    let source = if env_target != 0 {
++        "LARP_STREAM_BUDGET_MB"
++    } else if launch != 0 {
++        "--stream-budget"
+     } else {
+-        (BUDGET_AUTO, "a third of this card's budget")
++        "auto 40% of this card's budget"
+     };
+@@ -250,3 +266,4 @@ fn lower_budget() {
+     let t = title();
+-    // SAFETY: the title's pool budget, eight bytes in its mapped image.
++    // SAFETY: init is paused in `open` before any hand-out; the native pool
++    // budget is eight bytes in the title's mapped image.
+     let own = unsafe { (t.budget as *const u64).read_volatile() };
+@@ -256,3 +273,3 @@ fn lower_budget() {
+             title_mb = own >> 20,
+-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
++            "streamed memory: the category target ({}) is not below the native pool; category budgets stay unchanged",
+             source
+@@ -261,2 +278,27 @@ fn lower_budget() {
+     }
++    // SAFETY: init is paused in `open` before any streaming worker runs.
++    let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
++    BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
++    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
++    tracing::info!(
++        "streamed memory: native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
++        own >> 20,
++        asked >> 20,
++        source,
++        mb(0),
++        mb(1)
++    );
++}
++
++/// Lowers category targets without restricting the admission of required pool loads.
++///
++/// # Safety
++/// The title's counters and category array are live and init is paused before
++/// any streaming worker can read them.
++unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIES]> {
++    // SAFETY: by the caller.
++    let own = unsafe { (t.budget as *const u64).read_volatile() };
++    if asked == 0 || own == 0 || asked >= own {
++        return None;
++    }
+     let mut categories = [[0u64; 2]; CATEGORIES];
+@@ -264,5 +306,3 @@ fn lower_budget() {
+         let at = (t.categories + i * 8) as *mut u64;
+-        // SAFETY: the title's ten budgets, eight bytes each, in its mapped
+-        // image; its init thread is in the pager's init and nothing reads
+-        // them before a hand-out.
++        // SAFETY: ten 8-byte category budgets in the title's mapped image.
+         unsafe {
+@@ -273,14 +313,3 @@ fn lower_budget() {
+     }
+-    // SAFETY: the title's pool budget, as above.
+-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
+-    BUDGET_FROM.store(from, Relaxed);
+-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+-    tracing::info!(
+-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+-        own >> 20,
+-        asked >> 20,
+-        source,
+-        mb(0),
+-        mb(1)
+-    );
++    Some(categories)
+ }
+@@ -295,3 +324,3 @@ pub fn open(base: usize, len: usize) {
+     *state() = Some(State::new(base, pages));
+-    lower_budget();
++    lower_categories();
+     tracing::debug!(
+@@ -320,6 +349,6 @@ fn title() -> &'static Title {
+ /// The title's lock, held while this lives.
+-struct Locked(&'static Title);
++struct Locked<'a>(&'a Title);
+ 
+-impl Locked {
+-    fn take() -> Locked {
++impl Locked<'static> {
++    fn take() -> Self {
+         let t = title();
+@@ -332,3 +361,3 @@ impl Locked {
+ 
+-impl Drop for Locked {
++impl Drop for Locked<'_> {
+     fn drop(&mut self) {
+@@ -340,3 +369,3 @@ impl Drop for Locked {
+ 
+-impl Locked {
++impl Locked<'_> {
+     fn used(&self) -> u64 {
+@@ -354,2 +383,12 @@ impl Locked {
+     }
++    /// Checks additional committed bytes (not space reused in an existing
++    /// small page); sets `g_mem_stream_starved` only on a genuine budget hit.
++    fn allows(&self, bytes: u64) -> bool {
++        if self.used().checked_add(bytes).is_some_and(|used| used <= self.budget()) {
++            return true;
++        }
++        self.starve();
++        refuse(REFUSED_BUDGET, bytes);
++        false
++    }
+     fn starve(&self) {
+@@ -713,3 +752,3 @@ impl State {
+     /// page if one has them; a new page adds 64 KiB to the title's count,
+-    /// unless it stands at the budget.
++    /// if that fits within the budget.
+     fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+@@ -728,4 +767,3 @@ impl State {
+         let asked = u64::from(n) * SLOT as u64;
+-        if t.used() == t.budget() {
+-            refuse(REFUSED_BUDGET, asked);
++        if !t.allows(PAGE as u64) {
+             return None;
+@@ -833,2 +871,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+     let t = Locked::take();
++    let mut g = state();
++    let Some(st) = g.as_mut() else {
++        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
++        return false;
++    };
++    // SAFETY: the caller's map, with the title's lock and allocator state held.
++    unsafe { alloc_map_locked(&t, st, map) }
++}
++
++/// Allocates a resource map while the title's lock and allocator state are held.
++///
++/// # Safety
++/// As [`alloc_map`].
++unsafe fn alloc_map_locked(t: &Locked, st: &mut State, map: *mut u8) -> bool {
+     // SAFETY: the map's header and chunks, by the contract.
+@@ -838,25 +890,24 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+-    // The title's estimate before any hand-out: blocks by their 64 KiB, the
+-    // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
+-    // KiB pages they would fill together.
+-    let (mut slots, mut blocks) = (0u32, 0u64);
++    // Reserve only the blocks up front (`larpcity/larp #2411`). Charging every
++    // small chunk as brand-new 64 KiB pages falsely refused maps that could
++    // reuse free 4 KiB slots in existing Small pages and tripped `starve()`.
++    let mut blocks = 0u64;
+     for i in 0..count {
+         let s = size(i);
+-        if s.wrapping_add(4095) < 0x10000 {
+-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+-        } else {
+-            blocks = blocks.wrapping_add(round64k(s));
++        if s >= BIG {
++            let Some(total) = s
++                .checked_add(0xFFFF)
++                .and_then(|rounded| blocks.checked_add(rounded & !0xFFFF))
++            else {
++                t.starve();
++                refuse(REFUSED_BUDGET, u64::MAX);
++                return false;
++            };
++            blocks = total;
+         }
+     }
+-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+-    if t.used().wrapping_add(total) > t.budget() {
+-        t.starve();
+-        refuse(REFUSED_BUDGET, total);
++    if !t.allows(blocks) {
+         return false;
+     }
+-    let mut g = state();
+-    let Some(st) = g.as_mut() else {
+-        breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
+-        return false;
+-    };
++    t.set_used(t.used() + blocks);
+     let mut done = 0;
+@@ -866,3 +917,3 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+         let at = if s < BIG {
+-            st.slots(&t, slots_for(s), gpu)
++            st.slots(t, slots_for(s), gpu)
+         } else {
+@@ -871,3 +922,3 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+         let Some(at) = at else { break };
+-        // SAFETY: as above.
++        // SAFETY: the current chunk belongs to the caller's live map.
+         unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
+@@ -876,4 +927,3 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+     if done < count {
+-        // What was handed out goes back, the last first; the title's count
+-        // keeps only what its small pages did.
++        // Small pages undo their own charges; return the block reservation too.
+         for i in (0..done).rev() {
+@@ -883,3 +933,3 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+             if s < BIG {
+-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
++                st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
+             } else {
+@@ -889,2 +939,3 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+         }
++        t.set_used(t.used() - blocks);
+         add(REFUSED_MAPS, 1);
+@@ -896,3 +947,2 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
+         if s >= BIG {
+-            t.set_used(t.used().wrapping_add(round64k(s)));
+             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
+@@ -1065,2 +1115,4 @@ static BREACHES: AtomicU64 = AtomicU64::new(0);
+ static COMMITTED: AtomicU64 = AtomicU64::new(0);
++/// Cumulative hand-outs refused since startup, for `cardmem::pressure_tick`.
++static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -1074,2 +1126,3 @@ fn refuse(i: usize, bytes: u64) {
+     add(i, 1);
++    REFUSED_TOTAL.fetch_add(1, Relaxed);
+     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+@@ -1077,2 +1130,12 @@ fn refuse(i: usize, bytes: u64) {
+ 
++/// Streaming-pressure sample: cumulative refusals since startup and the
++/// title's pool use and budget in bytes. `None` before the arena is open.
++pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
++    if ARENA[1].load(Relaxed) == 0 {
++        return None;
++    }
++    let (used, budget) = title_use();
++    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
++}
++
+ /// The shortest time between two INFO lines of refused hand-outs.
+@@ -1276,30 +1339,89 @@ mod tests {
+ 
++    fn with_map_pool(budget: u64, pages: u32, test: impl FnOnce(&Locked, &mut State)) {
++        use windows_sys::Win32::System::Memory::{
++            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
++        };
++
++        struct Arena(*mut std::ffi::c_void);
++        impl Drop for Arena {
++            fn drop(&mut self) {
++                // SAFETY: the reservation made below, no longer in use.
++                assert_ne!(unsafe { VirtualFree(self.0, 0, MEM_RELEASE) }, 0);
++            }
++        }
++        // SAFETY: reserves a private arena; State commits only its pages.
++        let arena = Arena(unsafe {
++            VirtualAlloc(std::ptr::null(), pages as usize * PAGE, MEM_RESERVE, PAGE_READWRITE)
++        });
++        assert!(!arena.0.is_null());
++        let (mut used, mut peak, mut starved) = (0u64, 0u64, 0u8);
++        extern "system" fn unlock(_: usize) {}
++        let title = Title {
++            lock: 0,
++            lock_fn: 0,
++            unlock_fn: unlock as *const () as usize,
++            used: (&raw mut used) as usize,
++            budget: (&raw const budget) as usize,
++            starved: (&raw mut starved) as usize,
++            peak: (&raw mut peak) as usize,
++            categories: 0,
++        };
++        let t = Locked(&title);
++        let mut st = State::new(arena.0 as usize, pages);
++        test(&t, &mut st);
++        assert!(t.used() <= t.budget());
++        assert_eq!(t.used(), st.counted);
++    }
++
++    fn resource_map(virtuals: u8, sizes: &[u64]) -> Vec<u8> {
++        let mut map = vec![0u8; 16 + 24 * sizes.len()];
++        map[0] = virtuals;
++        map[1] = (sizes.len() as u8).saturating_sub(virtuals);
++        for (i, &s) in sizes.iter().enumerate() {
++            map[16 + 24 * i + 16..16 + 24 * i + 24].copy_from_slice(&s.to_le_bytes());
++        }
++        map
++    }
++
++    #[test]
++    fn small_chunks_reuse_existing_page_at_full_budget_without_starving() {
++        with_map_pool(PAGE as u64, 4, |t, st| {
++            let first = st.slots(t, 1, false).unwrap();
++            assert_eq!(t.used(), PAGE as u64);
++            let mut map = resource_map(1, &[SLOT as u64]);
++            // SAFETY: isolated map and pool; reuses free slot in existing page.
++            assert!(unsafe { alloc_map_locked(t, st, map.as_mut_ptr()) });
++            assert_eq!(t.used(), PAGE as u64);
++            assert_eq!(unsafe { (t.0.starved as *const u8).read() }, 0);
++            let second = u64::from_le_bytes(map[24..32].try_into().unwrap()) as usize;
++            assert_eq!(second, first + SLOT);
++        });
++    }
++
++    #[test]
++    fn map_returns_reserved_block_budget_after_arena_exhaustion() {
++        with_map_pool(4 * PAGE as u64, 2, |t, st| {
++            let mut map = resource_map(1, &[PAGE as u64; 3]);
++            // SAFETY: three 1-page blocks in a 2-page arena fail and unwind cleanly.
++            assert!(!unsafe { alloc_map_locked(t, st, map.as_mut_ptr()) });
++            assert_eq!(t.used(), 0);
++            assert!(st.blocks.is_empty());
++        });
++    }
++
+     #[test]
+-    fn auto_stream_budget_holds_small_cards_to_a_third_of_their_budget() {
++    fn auto_category_target_scales_small_cards_and_respects_explicit_targets() {
+         const MIB: u64 = 1 << 20;
+-        // An asked-for budget under the third stands, and any on a large card.
+-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+-        assert_eq!(auto_stream_budget(5000 * MIB, 8 << 30, 16 << 30), 5000 * MIB);
+-        // The release's 2500 MB on an 8 GB card: kept where a third is more
+-        // (a 7,680 MB budget), 2,455 MB on Windows 10's 7,365 MB, 2,152 MB on
+-        // Windows 11's 6,456 MB (issue 4), and kept where the budget is unknown.
+-        assert_eq!(auto_stream_budget(2500 * MIB, 7680 * MIB, 8 << 30), 2500 * MIB);
+-        assert_eq!(auto_stream_budget(2500 * MIB, 7365 * MIB, 8 << 30), (7365 * MIB / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(2500 * MIB, 6456 * MIB, 8 << 30), (6456 * MIB / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(2500 * MIB, 0, 8 << 30), 2500 * MIB);
+-        // No ask: a third of the smaller of process budget and the adapter's
+-        // physical memory, gated on the physical size being under 10 GiB.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+-        // A larger adapter whose process budget currently sits below the
+-        // gate (pressure, or a low --card-budget) is not a small card.
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
+-        // At and above the physical gate, and with either figure unknown,
+-        // nothing is asked for.
+-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
+-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
++        let forty_pct = |bytes: u64| ((bytes * 2) / 5) & !0xFFFF;
++        assert_eq!(auto_category_target(2500 * MIB, 8 << 30, 8 << 30), 2500 * MIB);
++        assert_eq!(auto_category_target(2950 * MIB, 7365 * MIB, 8 << 30), 2950 * MIB);
++        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
++        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), forty_pct(8 << 30));
++        assert_eq!(auto_category_target(0, 7365 * MIB, 8 << 30), forty_pct(7365 * MIB));
++        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), forty_pct(6 << 30));
++        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
++        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
++        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
++        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
++        assert_eq!(auto_category_target(0, 0, 0), 0);
+     }

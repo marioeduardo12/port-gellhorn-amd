@@ -1,0 +1,162 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f582694..d352d9d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2657,3 +2657,9 @@ fn create() -> windows::core::Result<Host> {
+         }
+-        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
++        let rx7600 = is_amd && adapter.as_ref().and_then(|a| a.GetDesc1().ok()).is_some_and(|d| {
++            let name = String::from_utf16_lossy(&d.Description);
++            name.trim_end_matches(char::from(0)).trim() == "AMD Radeon RX 7600"
++        });
++        if larp_shader::emit::configure_rx7600_visuals(rx7600) {
++            tracing::info!("shader translation: RX 7600 foliage deferred discard (109 variants), lens ghost jitter 25%");
++        } else if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+             tracing::info!(
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 25b8508..5365774 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -6785,2 +6785,10 @@ impl<'a> Lower<'a> {
+         }
++        // Reuse the divergent-block path for the whole shader on RX 7600.
++        // The export mask still discards the pixel after derivative users.
++        if super::rx7600_visuals() && super::FOLIAGE_PS.binary_search(&super::by_hash::current_hash()).is_ok() {
++            if self.quad_live_on.insert(v) {
++                LIVE_QUADS.with(|n| n.set([n.get()[0], n.get()[1] + 1]));
++            }
++            return Ok(t);
++        }
+         let whole = self.quad_whole.get_or_insert_with(|| quad_blocks(self.x.st));
+@@ -10950,3 +10958,15 @@ impl<'a> Lower<'a> {
+                     12 | 13 => self.trig_turns(a, op == 12),
+-                    22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
++                    22 => {
++                        let noise = self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF));
++                        if super::rx7600_visuals() && super::lens_jitter(super::by_hash::current_hash(), inst.machine.offset) {
++                            // The next instruction maps [0,1) to [-1,1).
++                            // Centre on 0.5 so the mean sample position stays fixed.
++                            let scale = self.s.m.f32(0.25f32.to_bits());
++                            let bias = self.s.m.f32(0.375f32.to_bits());
++                            let scaled = self.s.m.bin(c, Bin::Mul, noise, scale);
++                            self.s.m.bin(c, Bin::Add, scaled, bias)
++                        } else {
++                            noise
++                        }
++                    }
+                     _ => self.unary(op, a),
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index c19e71f..0febc2f 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -620,2 +620,65 @@ impl NoLiveQuads {
+ 
++// RX 7600 on Windows: avoid undefined gradients on alpha-tested edges
++// without asking the driver to read helper lanes (larp #3027, #3535).
++// Keep immediate discard for the five RDNA device-loss cases (#63).
++const EARLY_DISCARD: [u64; 5] = [
++    0x35df_f737_5942_8365,
++    0x43fc_2af1_f709_20f1,
++    0x59b1_ba49_4f18_c894,
++    0xb375_6505_5f2f_7d3b,
++    0xc10e_7d95_d826_6d2a,
++];
++// BLAKE3 prefixes of validated PS_PropFoliage, mirror foliage, PS_Imposter
++// and PS_TreeEntityMask variants from this build. Unknown variants retain
++// immediate discard, including other materials that use alpha testing.
++#[rustfmt::skip]
++const FOLIAGE_PS: &[u64] = &[
++    0x000cf64578e85220, 0x05d402f83fc0c763, 0x0935fc497494ab52, 0x12d3eec7a6799464, 0x16f793480f6ec4a3,
++    0x18ab551e9fb6568d, 0x19e772d858b4a688, 0x224c743d03234bcd, 0x22c259d5a0f4897d, 0x299e6a816971632e,
++    0x2a87d464d0b435e3, 0x2b6713a996322d65, 0x2b8c2800f43621d9, 0x2d3b1c4e36c531c8, 0x308eca8147ac13e8,
++    0x354de41b27a7e794, 0x35ac05326ede1019, 0x37d7d442b09b85ea, 0x380766472adb36b7, 0x3b53dbb81f0295f8,
++    0x3dc92688d60c8ebd, 0x44df788ed771cedc, 0x4562c922724ce93c, 0x47baf2fbbcf5889a, 0x488b335d556ef168,
++    0x489dd4dab46b5969, 0x491b22ebcc9bfd88, 0x4c4e07f11423456f, 0x4eca085e05c2f2d0, 0x51ebdc978564eb15,
++    0x54dc9548c4be099f, 0x55ff324933d19664, 0x5624768772c43810, 0x573472aa088d07f5, 0x59ffda1cba5b8457,
++    0x5a503d418a1b63b6, 0x5e1eb0328d012f44, 0x5e799366a2adeccf, 0x60b7d765a6d67d35, 0x63296097bcbf71e6,
++    0x64ea0f3428db6a24, 0x6539386abadf88c7, 0x6730cbbb6aaa57b1, 0x67d09d1d0aa56757, 0x69d336ccced08035,
++    0x70214e829e742a34, 0x70acf9ffdd24a6ce, 0x73e47121118c7bbf, 0x76547ba147406772, 0x778b687c5ab60211,
++    0x7854ffc41a0c0e46, 0x7a47010af61729d4, 0x7a9adf19d7d981c7, 0x7b3c23f2afa5d9fd, 0x7e227c35a1463040,
++    0x8656aa6001e1a34e, 0x8b80bb84637f9118, 0x8bbc154295243bc6, 0x8d186bdc555ef861, 0x954db2518c901f7e,
++    0x959637c7dac84715, 0x999de9c4262184ce, 0x9bc292e5d5edc902, 0x9c48ef809fc310ea, 0x9cbd14b50e3697c6,
++    0x9db40656c526e398, 0xa2002988df37261d, 0xa298ea200f0b851c, 0xa37e9d8644109a51, 0xa7f5165c3ec2e75b,
++    0xaae5a04d3d782cc5, 0xb0386fcdf59ae3d6, 0xb698e137856b0acb, 0xb933ac4d44423411, 0xbce743e26cb7a33c,
++    0xbe80b557f82da875, 0xbf63784e39c0443b, 0xc285e7ce025594ed, 0xc385447aa0767a79, 0xc3b101514772910a,
++    0xc40aea97d7451da0, 0xc78c36d7e5ce34b5, 0xc9a51377925b5b87, 0xc9b1aa037ac50d98, 0xca5bca0cf963e6cb,
++    0xcae8e4ccbf973af7, 0xccfabc83c5c1cd02, 0xd0710490ccfa3a6e, 0xd189e2f0a2e93122, 0xd36fbc216a380621,
++    0xd3bf7d8dc468a3d7, 0xd54764d41ca964af, 0xd5abc54232e30e15, 0xdc2b57e95a7fa451, 0xde5b40847266d200,
++    0xe25e167a2d6b6450, 0xe38e0aa38978bfef, 0xe8a0adf352c462e6, 0xe97925844415fcb9, 0xee164cc7cdb9b7eb,
++    0xefc8f9d69a56af00, 0xf0905e31ccf40d8e, 0xf0e55943500b13be, 0xf0fc6436f933acaa, 0xf1cd7ea4a3637815,
++    0xf2466b619490ffc4, 0xfaf4add804c52575, 0xfb2a9b7d4c198b67, 0xfc839067429fde2d,
++];
++
++/// Only the signed sampling jitter in PS_CalculateGhosts. Leave its
++/// angular star pattern and the later radial coordinates unchanged.
++fn lens_jitter(hash: u64, offset: usize) -> bool {
++    hash == 0x9b75_e0fb_dd13_c3aa && offset == 0x408
++}
++
++static RX7600_VISUALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Set once at adapter selection, before the shader cache is opened.
++/// Explicit LARP_NO_LIVE_QUADS policies keep their previous behaviour.
++pub fn configure_rx7600_visuals(rx7600: bool) -> bool {
++    let enabled = rx7600 && live_quads_host() && matches!(no_live_quads(), NoLiveQuads::ByHost);
++    RX7600_VISUALS.store(enabled, std::sync::atomic::Ordering::Relaxed);
++    enabled
++}
++
++fn rx7600_visuals() -> bool {
++    RX7600_VISUALS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++fn early_discard(policy: &NoLiveQuads, amd: bool, defer: bool, hash: u64) -> bool {
++    policy.takes(amd, hash) && (!defer || EARLY_DISCARD.contains(&hash) || FOLIAGE_PS.binary_search(&hash).is_err())
++}
++
+ fn no_live_quads_read() -> &'static (NoLiveQuads, Vec<String>) {
+@@ -639,2 +702,5 @@ pub fn no_live_quads_unread() -> &'static [String] {
+ pub fn no_live_quads_key() -> Option<String> {
++    if rx7600_visuals() {
++        return Some("rx7600-foliage-ghosts-v2".to_owned());
++    }
+     no_live_quads().key(live_quads_host())
+@@ -671,3 +737,5 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
+     }
+-    if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
++    if early_discard(no_live_quads(), live_quads_host(), rx7600_visuals(), by_hash::hash(c))
++        && !structure::live_quad_sources(p).is_empty()
++    {
+         return structure::without_live_quads(|| translate_structured(c, native, p));
+@@ -1494,2 +1562,31 @@ mod no_live_quads_tests {
+ 
++    #[test]
++    fn lens_jitter_is_specific_to_one_sample_offset() {
++        let h = 0x9b75_e0fb_dd13_c3aa;
++        assert!(super::lens_jitter(h, 0x408));
++        for pc in [0x608, 0x768, 0x76c] {
++            assert!(!super::lens_jitter(h, pc));
++        }
++        assert!(!super::lens_jitter(h ^ 1, 0x408));
++    }
++
++    #[test]
++    fn deferred_discard_preserves_rdna_exclusions() {
++        use super::{EARLY_DISCARD, early_discard};
++        let p = NoLiveQuads::ByHost;
++        for h in EARLY_DISCARD {
++            assert!(early_discard(&p, true, true, h));
++        }
++        assert!(super::FOLIAGE_PS.windows(2).all(|w| w[0] < w[1]));
++        for &h in super::FOLIAGE_PS {
++            assert!(!early_discard(&p, true, true, h));
++            assert!(early_discard(&p, true, false, h));
++        }
++        assert!(early_discard(&p, true, true, 42));
++        assert!(early_discard(&p, true, false, 42));
++        assert!(!early_discard(&p, false, false, 42));
++        assert!(early_discard(&NoLiveQuads::All, true, false, 42));
++        assert!(!early_discard(&NoLiveQuads::None, true, false, A));
++    }
++
+     #[test]
